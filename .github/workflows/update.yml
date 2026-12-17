@@ -1,0 +1,59 @@
+name: Update
+
+# Every six hours: move to the latest stable Ardia, build it, load a page with
+# it, and only then push. A release that fails any step is never published
+# here, and GitHub emails the repository owner about the failed run.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-${{ github.ref }}
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+
+      - name: Look for a new release
+        id: update
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          ./update.sh
+          if ! git diff --quiet sources.json; then
+            echo "version=$(jq -r .version sources.json)" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        if: steps.update.outputs.version || github.event_name != 'schedule'
+        run: nix build -L .#ardia
+
+      - name: Smoke test
+        if: steps.update.outputs.version || github.event_name != 'schedule'
+        run: |
+          # Ubuntu blocks the user namespaces that Chromium's sandbox needs.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          ./smoke-test.sh "$(readlink -f result)"
+
+      - name: Push the update
+        if: steps.update.outputs.version
+        env:
+          VERSION: ${{ steps.update.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "ardia: update to $VERSION" sources.json
+          git push
